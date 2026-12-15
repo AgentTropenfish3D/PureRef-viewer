@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PUR-Viewer</title>
+<meta name="claude:search" content="Browser-Viewer für PureRef-Dateien (.pur). Man zieht eine .pur-Datei auf die Seite und sieht das Board mit Bildern, Notizen und Zeichnungen, frei zoom- und verschiebbar, mit Blättern von Bild zu Bild. Alles läuft lokal im Browser, nichts wird hochgeladen. Auch bekannt als PureRef-Viewer oder Referenzboard-Betrachter.">
+<style>
+:root{--bg:#f4f4f2;--fg:#1d1d1b;--bar:#ffffff;--line:#d6d6d2;--acc:#2e84aa;--hov:#ececea;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1c1c1b;--fg:#ececea;--bar:#262625;--line:#3a3a38;--hov:#33332f;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#1c1c1b;--fg:#ececea;--bar:#262625;--line:#3a3a38;--hov:#33332f;color-scheme:dark}
+html{height:100%;scroll-padding-top:env(safe-area-inset-top,0px)}
+body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100%}
+#bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 10px;background:var(--bar);border-bottom:1px solid var(--line)}
+#bar b{font-weight:600}#meta,#pg,#zoom{opacity:.65;font-size:12.5px;white-space:nowrap}.sp{flex:1}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:7px;padding:4px 10px;cursor:pointer}
+button:hover{background:var(--hov)}button.p{background:var(--acc);border-color:var(--acc);color:#fff}
+#stage{position:relative;flex:1;overflow:hidden;touch-action:none;cursor:grab;background:#232323;--nf:#ececec}
+#stage.drag{cursor:grabbing}
+#world{position:absolute;left:0;top:0;transform-origin:0 0}
+.item{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0}
+.crop{position:absolute;overflow:hidden}
+.crop img,.item>img{position:absolute;left:0;top:0;max-width:none;transform-origin:0 0;user-select:none;-webkit-user-drag:none}
+.note{position:absolute;left:0;top:0;width:max-content;transform:translate(-50%,-50%);color:var(--nf);white-space:pre-wrap;font-family:"Open Sans",system-ui,sans-serif}
+#msg{position:absolute;inset:0;display:grid;place-items:center;padding:20px;pointer-events:none}
+#msg .box{pointer-events:auto;max-width:420px;text-align:center;padding:30px 28px;border:2px dashed #888;border-radius:16px;background:rgba(127,127,127,.12);color:#ddd;cursor:pointer}
+#msg .box.over{border-color:var(--acc);background:rgba(46,132,170,.25)}
+#msg h2{margin:0 0 8px;font-size:19px}#msg p{margin:4px 0;opacity:.8}
+</style>
+</head>
+<body>
+<div id="app">
+ <div id="bar">
+  <b>PUR-Viewer</b><span id="meta"></span><span class="sp"></span>
+  <button id="prev" title="Vorheriges Bild (←)">‹</button><span id="pg"></span><button id="next" title="Nächstes Bild (→)">›</button>
+  <button id="fit" title="Alles zeigen (F)">Alles</button><button id="one" title="100 % (1)">100 %</button><button id="bgb" title="Hintergrund wechseln">Hintergrund</button><span id="zoom"></span>
+  <button id="open" class="p">Öffnen</button>
+ </div>
+ <div id="stage"><div id="world"></div>
+  <div id="msg"><div class="box" id="box"><h2>.pur-Datei öffnen</h2><p>Datei hierher ziehen oder klicken</p><p style="font-size:12px">Alles bleibt lokal in deinem Browser.</p></div></div>
+ </div>
+</div>
+<input type="file" id="file" hidden>
+<script>
+const $=s=>document.querySelector(s),stage=$('#stage'),world=$('#world');
+let S=1,TX=0,TY=0,pages=[],pi=-1,bgi=0;
+const DV=b=>new DataView(b.buffer,b.byteOffset,b.byteLength);
+
+/* ---------- Minimaler SQLite-Leser ---------- */
+function sqlite(u8){
+ const dv=DV(u8);let ps=dv.getUint16(16);if(ps===1)ps=65536;const U=ps-u8[20];
+ const page=n=>u8.subarray((n-1)*ps,n*ps);
+ const vi=(a,p)=>{let v=0;for(let i=0;i<8;i++){const b=a[p+i];v=v*128+(b&127);if(b<128)return[v,p+i+1]}return[v*256+a[p+8],p+9]};
+ function payload(pg,p,len){
+  const X=U-35;if(len<=X)return pg.subarray(p,p+len);
+  const M=((U-12)*32/255|0)-23,K=M+((len-M)%(U-4)),loc=K<=X?K:M,out=new Uint8Array(len);
+  out.set(pg.subarray(p,p+loc));let o=loc,nx=DV(pg).getUint32(p+loc);
+  while(o<len&&nx){const op=page(nx);nx=DV(op).getUint32(0);const t=Math.min(U-4,len-o);out.set(op.subarray(4,4+t),o);o+=t}
+  return out;
+ }
+ function record(a){
+  let[hs,p]=vi(a,0),q=hs;const types=[],row=[];
+  while(p<hs){let t;[t,p]=vi(a,p);types.push(t)}
+  for(const t of types){
+   let v=null,n=0;
+   if(t>=1&&t<=6){n=[0,1,2,3,4,6,8][t];v=0;for(let i=0;i<n;i++)v=v*256+a[q+i];if(a[q]&128)v-=Math.pow(2,8*n)}
+   else if(t===7){n=8;v=DV(a).getFloat64(q)}
+   else if(t===8)v=0;else if(t===9)v=1;
+   else if(t>=12){n=t%2?(t-13)/2:(t-12)/2;v={b:a.subarray(q,q+n),text:t%2===1}}
+   row.push(v);q+=n;
+  }
+  return row;
+ }
+ function walk(root,fn){
+  const pg=page(root),d=DV(pg),o=root===1?100:0,ty=pg[o],n=d.getUint16(o+3);
+  if(ty===13){for(let i=0;i<n;i++){let p=d.getUint16(o+8+2*i),len,id;[len,p]=vi(pg,p);[id,p]=vi(pg,p);fn(id,record(payload(pg,p,len)))}}
+  else if(ty===5){for(let i=0;i<n;i++)walk(d.getUint32(d.getUint16(o+12+2*i)),fn);walk(d.getUint32(o+8),fn)}
+ }
+ const txt=c=>c?new TextDecoder().decode(c.b):'',master=[];
+ walk(1,(id,r)=>master.push(r));
+ return name=>{
+  const m=master.find(r=>txt(r[0])==='table'&&txt(r[1])===name);if(!m)return[];
+  const sql=txt(m[4]),defs=[];let depth=0,cur='';
+  for(const ch of sql.slice(sql.indexOf('(')+1,sql.lastIndexOf(')'))){if(ch==='(')depth++;if(ch===')')depth--;if(ch===','&&!depth){defs.push(cur);cur=''}else cur+=ch}
+  defs.push(cur);
+  const cols=defs.map(s=>s.trim().split(/\s+/)[0]),alias=defs.findIndex(s=>/INTEGER\s+PRIMARY\s+KEY/i.test(s)),rows=[];
+  walk(m[3],(id,r)=>{const o={};cols.forEach((c,i)=>o[c]=i===alias?id:(r[i]===undefined?null:r[i]));rows.push(o)});
+  return rows;
+ };
+}
+/* PureRef speichert die ersten Bytes der Datenbank am Dateiende und ersetzt sie vorne durch eine Vorschau */
+function unwrap(u){
+ const M='SQLite format 3\0',at=i=>{for(let k=0;k<16;k++)if(u[i+k]!==M.charCodeAt(k))return false;return true};
+ if(at(0))return u;
+ for(let T=u.length-100;T>0;T--)if(u[T]===83&&at(T)){
+  let ps=DV(u.subarray(T,T+100)).getUint16(16);if(ps===1)ps=65536;
+  if(ps>=512&&(ps&(ps-1))===0){const N=u.length-T,o=new Uint8Array(T);o.set(u.subarray(T));o.set(u.subarray(N,T),N);return o}
+ }
+ throw new Error('Das ist keine gültige PureRef-Datei.');
+}
+
+/* ---------- Qt-Datenströme dekodieren ---------- */
+const txt=c=>c?new TextDecoder().decode(c.b):'';
+const raw=c=>{if(!c||!c.b)return null;if(!c.text)return c.b;
+ try{const s=new TextDecoder('utf-8',{fatal:true}).decode(c.b),o=new Uint8Array(s.length);for(let i=0;i<s.length;i++){const k=s.charCodeAt(i);if(k>255)return c.b;o[i]=k}return o}catch{return c.b}};
+const tf=b=>!b||b.length<77?[1,0,0,0,1,0,0,0,1]:Array.from({length:9},(_,i)=>DV(b).getFloat64(5+8*i));
+const mat=t=>`matrix(${t[0]},${t[1]},${t[3]},${t[4]},${t[6]},${t[7]})`;
+const hdr=b=>{const d=DV(b);return d.getInt32(0)===1024?9+d.getInt32(5):5};
+function pathBox(b){
+ if(!b)return null;const d=DV(b),o=hdr(b),n=d.getInt32(o);let x0=1/0,y0=1/0,x1=-1/0,y1=-1/0;
+ for(let i=0;i<n;i++){const x=d.getFloat64(o+8+i*20),y=d.getFloat64(o+16+i*20);x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y)}
+ return n?{x:x0,y:y0,w:x1-x0,h:y1-y0}:null;
+}
+function strokes(b){
+ const d=DV(b);let o=hdr(b);const n=d.getUint32(o),out=[];o+=4;let X0=1/0,Y0=1/0,X1=-1/0,Y1=-1/0;
+ for(let k=0;k<n;k++){
+  o+=1;const a=d.getUint16(o+1)>>8,r=d.getUint16(o+3)>>8,g=d.getUint16(o+5)>>8,bl=d.getUint16(o+7)>>8;o+=11;
+  const w=d.getFloat64(o);o+=8;const cnt=d.getUint32(o);o+=4;const els=[];
+  for(let i=0;i<cnt;i++){els.push([d.getInt32(o),d.getFloat64(o+4),d.getFloat64(o+12)]);o+=20}
+  if(cnt)o+=8;const px=d.getFloat64(o),py=d.getFloat64(o+8);o+=20;
+  if(!cnt){X0=Math.min(X0,px);X1=Math.max(X1,px);Y0=Math.min(Y0,py);Y1=Math.max(Y1,py)}
+  for(const e of els){X0=Math.min(X0,e[1]+px);X1=Math.max(X1,e[1]+px);Y0=Math.min(Y0,e[2]+py);Y1=Math.max(Y1,e[2]+py)}
+  const P=e=>`${e[1].toFixed(2)} ${e[2].toFixed(2)}`;let dd='';
+  for(let i=0;i<els.length;i++){const e=els[i];
+   if(e[0]===0)dd+='M'+P(e);else if(e[0]===1)dd+='L'+P(e);
+   else if(e[0]===2&&els[i+2]){dd+=`C${P(e)} ${P(els[i+1])} ${P(els[i+2])}`;i+=2}}
+  if(!els.length)dd=`M${px.toFixed(2)} ${py.toFixed(2)}l.01 0`;else if(els.length===1)dd+='l.01 0';
+  out.push({d:dd,w,c:`rgba(${r},${g},${bl},${(a/255).toFixed(3)})`});
+ }
+ out.bb=[(X0+X1)/2||0,(Y0+Y1)/2||0];
+ return out;
+}
+const OKT=new Set('P DIV SPAN B I U S STRONG EM BR UL OL LI H1 H2 H3 H4 H5 H6 SUB SUP A'.split(' '));
+const OKC=new Set('color font-size font-weight font-style font-family text-decoration text-align background-color line-height text-indent margin-top margin-bottom margin-left margin-right'.split(' '));
+function css(src,e){for(const decl of(src.getAttribute('style')||'').split(';')){const i=decl.indexOf(':');if(i<0)continue;const k=decl.slice(0,i).trim().toLowerCase(),v=decl.slice(i+1).trim();if(OKC.has(k)&&!/url\(|expression|@|\\|javascript/i.test(v))e.style.setProperty(k,v)}}
+function clean(n,out){
+ for(const c of n.childNodes){
+  if(c.nodeType===3)out.appendChild(document.createTextNode(c.nodeValue));
+  else if(c.nodeType===1&&OKT.has(c.tagName)){const e=document.createElement(c.tagName==='A'?'span':c.tagName.toLowerCase());css(c,e);clean(c,e);out.appendChild(e)}
+ }
+}
+const color=s=>{s=(s||'').trim();if(/^#[0-9a-f]{8}$/i.test(s)){const a=parseInt(s.slice(1,3),16)/255;return`rgba(${parseInt(s.slice(3,5),16)},${parseInt(s.slice(5,7),16)},${parseInt(s.slice(7,9),16)},${a.toFixed(3)})`}return/^#?[0-9a-z]{3,20}$/i.test(s)&&s?(/^[0-9a-f]{6}$/i.test(s)?'#'+s:s):''};
+const b64=b=>{let s='';for(let i=0;i<b.length;i+=32768)s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));return btoa(s)};
+const mime=b=>b[0]===0x89?'png':b[0]===0x47?'gif':b[0]===0x52?'webp':'jpeg';
+
+/* ---------- Szene aufbauen ---------- */
+function build(q){
+ const items=q('items'),imgs=new Map(q('images').map(r=>[r.id,r])),ii=new Map(q('items_images').map(r=>[r.id,r])),
+  notes=new Map(q('items_notes').map(r=>[r.id,r])),draws=new Map(q('items_drawings').map(r=>[r.id,r])),kids=new Map(),uri=new Map();
+ for(const it of items){if(!kids.has(it.parent))kids.set(it.parent,[]);kids.get(it.parent).push(it)}
+ const byZ=(a,b)=>(a.z-b.z)||(a.id-b.id),SVG='http://www.w3.org/2000/svg';
+ function mk(it){
+  const el=document.createElement('div');el.className='item';el.style.transform=mat(tf(raw(it.transform)));
+  if(it.opacity!=null&&it.opacity<1)el.style.opacity=it.opacity;
+  const id=it.id,name=txt(it.name);if(name)el.dataset.name=name;
+  if(ii.has(id)){
+   el.dataset.kind='image';const im=ii.get(id),img=imgs.get(im.image);
+   if(img&&img.data){
+    if(!uri.has(img.id))uri.set(img.id,`data:image/${mime(img.data.b)};base64,${b64(img.data.b)}`);
+    const T=tf(raw(im.image_transform)),box=pathBox(raw(im.image_bounds)),i=new Image();
+    i.draggable=false;i.src=uri.get(img.id);if(img.width){i.width=img.width;i.height=img.height}
+    i.style.transform=mat([T[0],T[1],0,T[3],T[4],0,T[6]-(box?box.x:0),T[7]-(box?box.y:0)]);
+    if(box){const c=document.createElement('div');c.className='crop leaf';Object.assign(c.style,{left:box.x+'px',top:box.y+'px',width:box.w+'px',height:box.h+'px'});c.appendChild(i);el.appendChild(c)}
+    else{i.className='leaf';el.appendChild(i)}
+   }
+  }else if(notes.has(id)){
+   el.dataset.kind='note';const n=notes.get(id),d=document.createElement('div');d.className='note leaf';
+   const w=new DOMParser().parseFromString(txt(n.text),'text/html'),inner=document.createElement('div');css(w.body,inner);clean(w.body,inner);d.appendChild(inner);
+   const fs=raw(n.fixed_size);if(fs&&fs.length>=21){const fw=DV(fs).getFloat64(5);if(fw>0)d.style.width=fw+'px'}
+   const tc=color(txt(n.text_color)),bc=color(txt(n.background_color));if(tc)d.style.color=tc;if(bc)d.style.background=bc;
+   el.appendChild(d);
+  }else if(draws.has(id)){
+   el.dataset.kind='draw';const sb=raw(draws.get(id).strokes);
+   if(sb&&sb.length>20){
+    const s=document.createElementNS(SVG,'svg');s.setAttribute('width','1');s.setAttribute('height','1');s.style.cssText='position:absolute;left:0;top:0;overflow:visible';
+    try{const sts=strokes(sb);for(const st of sts){const p=document.createElementNS(SVG,'path');p.setAttribute('d',st.d);p.setAttribute('fill','none');p.setAttribute('stroke',st.c);p.setAttribute('stroke-width',st.w);p.setAttribute('stroke-linecap','round');p.setAttribute('stroke-linejoin','round');p.setAttribute('class','leaf');s.appendChild(p)}}catch(e){}
+    el.appendChild(s);
+   }
+  }
+  (kids.get(id)||[]).sort(byZ).forEach(c=>el.appendChild(mk(c)));
+  return el;
+ }
+ (kids.get(-1)||[]).sort(byZ).forEach(c=>world.appendChild(mk(c)));
+ return[imgs.size||ii.size,notes.size,draws.size];
+}
+
+/* ---------- Ansicht ---------- */
+function view(){world.style.transform=`translate(${TX}px,${TY}px) scale(${S})`;$('#zoom').textContent=Math.round(S*100)+' %'}
+function zoomAt(f,cx,cy){const ns=Math.min(64,Math.max(.002,S*f));f=ns/S;TX=cx-(cx-TX)*f;TY=cy-(cy-TY)*f;S=ns;view()}
+function wr(el){const b=el.getBoundingClientRect(),r=stage.getBoundingClientRect();return{x:(b.left-r.left-TX)/S,y:(b.top-r.top-TY)/S,w:b.width/S,h:b.height/S}}
+function fitRect(r,pad=30){
+ const W=stage.clientWidth,H=stage.clientHeight;S=Math.min(64,Math.max(.002,Math.min((W-2*pad)/r.w,(H-2*pad)/r.h)));
+ TX=(W-r.w*S)/2-r.x*S;TY=(H-r.h*S)/2-r.y*S;view();
+}
+function fitAll(){
+ let x0=1/0,y0=1/0,x1=-1/0,y1=-1/0;
+ world.querySelectorAll('.leaf').forEach(l=>{const r=wr(l);if(!r.w&&!r.h)return;x0=Math.min(x0,r.x);y0=Math.min(y0,r.y);x1=Math.max(x1,r.x+r.w);y1=Math.max(y1,r.y+r.h)});
+ if(x0<x1)fitRect({x:x0,y:y0,w:x1-x0,h:y1-y0});
+}
+function pg(){$('#pg').textContent=pi>=0?`${pi+1} / ${pages.length}`:pages.length?`– / ${pages.length}`:''}
+function go(d){if(!pages.length)return;pi=pi<0?(d>0?0:pages.length-1):(pi+d+pages.length)%pages.length;fitRect(wr(pages[pi].querySelector('.leaf')),24);pg()}
+
+/* ---------- Datei laden ---------- */
+const msg=$('#msg'),box=$('#box');
+function say(h,p){box.innerHTML=`<h2>${h}</h2><p>${p||''}</p>`;msg.style.display='grid'}
+async function openFile(f){
+ if(!f)return;say('Lade …',f.name.replace(/[<>&]/g,''));
+ await new Promise(r=>setTimeout(r,30));
+ try{
+  const q=sqlite(unwrap(new Uint8Array(await f.arrayBuffer())));
+  world.textContent='';const[ni,nn,nd]=build(q);
+  pages=[...world.querySelectorAll('.item[data-kind=image]')].sort((a,b)=>(a.dataset.name||'').localeCompare(b.dataset.name||'',undefined,{numeric:true}));
+  pi=-1;msg.style.display='none';
+  $('#meta').textContent=`${f.name} · ${ni} Bilder · ${nn} Notizen · ${nd} Zeichnungen`;
+  pg();fitAll();
+ }catch(e){say('Datei konnte nicht gelesen werden',String(e.message||e).replace(/[<>&]/g,'')+'<br>Klicke, um eine andere Datei zu wählen.')}
+}
+const fin=$('#file');
+fin.onchange=()=>{openFile(fin.files[0]);fin.value=''};
+$('#open').onclick=box.onclick=()=>fin.click();
+addEventListener('dragover',e=>{e.preventDefault();box.classList.add('over')});
+addEventListener('dragleave',e=>{if(!e.relatedTarget)box.classList.remove('over')});
+addEventListener('drop',e=>{e.preventDefault();box.classList.remove('over');openFile(e.dataTransfer.files[0])});
+
+/* ---------- Bedienung ---------- */
+const ptr=new Map();
+stage.addEventListener('pointerdown',e=>{if(e.target.closest('#box'))return;stage.setPointerCapture(e.pointerId);ptr.set(e.pointerId,[e.clientX,e.clientY]);stage.classList.add('drag')});
+stage.addEventListener('pointermove',e=>{
+ const p=ptr.get(e.pointerId);if(!p)return;
+ if(ptr.size===1){TX+=e.clientX-p[0];TY+=e.clientY-p[1];view()}
+ else if(ptr.size===2){const o=[...ptr].find(([k])=>k!==e.pointerId)[1],r=stage.getBoundingClientRect();
+  const d0=Math.hypot(p[0]-o[0],p[1]-o[1]),d1=Math.hypot(e.clientX-o[0],e.clientY-o[1]);
+  TX+=(e.clientX-p[0])/2;TY+=(e.clientY-p[1])/2;if(d0>0)zoomAt(d1/d0,(e.clientX+o[0])/2-r.left,(e.clientY+o[1])/2-r.top);else view()}
+ ptr.set(e.pointerId,[e.clientX,e.clientY]);
+});
+const up=e=>{ptr.delete(e.pointerId);if(!ptr.size)stage.classList.remove('drag')};
+stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
+stage.addEventListener('wheel',e=>{e.preventDefault();const r=stage.getBoundingClientRect(),dy=e.deltaY*(e.deltaMode===1?16:1);zoomAt(Math.exp(-dy*(e.ctrlKey?.01:.0015)),e.clientX-r.left,e.clientY-r.top)},{passive:false});
+stage.addEventListener('dblclick',e=>{
+ const it=e.target.closest&&e.target.closest('[data-kind=image],[data-kind=note]');
+ if(!it)return fitAll();
+ const l=it.querySelector('.leaf');if(l){fitRect(wr(l),24);const k=pages.indexOf(it);if(k>=0){pi=k;pg()}}
+});
+$('#prev').onclick=()=>go(-1);$('#next').onclick=()=>go(1);$('#fit').onclick=()=>{pi=-1;pg();fitAll()};
+$('#one').onclick=()=>zoomAt(1/S,stage.clientWidth/2,stage.clientHeight/2);
+const BG=[['#232323','#ececec'],['#4a4a4a','#f2f2f2'],['#efefec','#1a1a1a']];
+$('#bgb').onclick=()=>{bgi=(bgi+1)%BG.length;stage.style.background=BG[bgi][0];stage.style.setProperty('--nf',BG[bgi][1])};
+addEventListener('keydown',e=>{
+ if(e.key==='ArrowRight')go(1);else if(e.key==='ArrowLeft')go(-1);
+ else if(e.key==='f'||e.key==='F'||e.key==='Escape'){pi=-1;pg();fitAll()}
+ else if(e.key==='1')$('#one').click();
+ else if(e.key==='+'||e.key==='=')zoomAt(1.3,stage.clientWidth/2,stage.clientHeight/2);
+ else if(e.key==='-')zoomAt(1/1.3,stage.clientWidth/2,stage.clientHeight/2);
+});
+addEventListener('resize',()=>{if(world.firstChild&&pi<0)fitAll()});
+view();
+</script>
+</body>
+</html>
